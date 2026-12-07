@@ -96,7 +96,7 @@ class EEGVisualizer:
         """
         self.update_interval = update_interval
         self.running = False
-        self.is_notebook = False
+        self.is_notebook = is_notebook
 
         # Set up PyVista visualization for Jupyter
         if self.is_notebook:
@@ -106,12 +106,12 @@ class EEGVisualizer:
             ## use pyqt to display in a separate window
             # pv.set_jupyter_backend('trame')  # Use static backend for compatibility
             # self.plotter = pv.Plotter()
-            self.multi_plotter = pvqt.MultiPlotter(nrows=1, ncols=1, show=False, title='Muliplotter', toolbar=True, menu_bar=True, editor=True)
+            self.multi_plotter = pvqt.MultiPlotter(nrows=1, ncols=1, show=False, title='EEG Electrode Quality', toolbar=True, menu_bar=True, editor=True)
             self.plotter = self.multi_plotter[0, 0] #.add_mesh(pv.Sphere())
 
         # Load the 3D model
         if model_path is None:
-            model_path = Path('EXTERNAL/meshes/CompleteEmotivEpocEEG.glb').resolve()
+            model_path = Path(__file__).resolve().parent / 'Resources' / 'meshes' / 'CompleteEmotivEpocEEG.glb'
         else:
             model_path = Path(model_path).resolve()
             
@@ -120,7 +120,6 @@ class EEGVisualizer:
             
         print(f"Loading 3D model from: {model_path}")
         self.headset = pv.read(model_path)
-        
 
         # Create electrode spheres at predefined positions
         # These are approximate positions for the Emotiv EPOC headset
@@ -128,39 +127,37 @@ class EEGVisualizer:
         self.electrode_names = deepcopy(electrode_names)
         self.electrode_names_dict = deepcopy(electrode_names_dict)
         self.electrode_name_to_position_center = deepcopy(electrode_name_to_position_center)
-        
-        # Create electrode spheres
+        self._electrode_name_to_index = {name: idx for idx, name in self.electrode_names_dict.items()}
+
+        # GLB loads as nested MultiBlock (Node_21 -> Node_0..Node_20 -> Mesh_i).
+        # PyVista 0.45 has get_index_by_name / keys, not get_block_by_name; names are Node_*, so map via electrode_names_dict indices.
+        self.parts_root = self._get_parts_root(self.headset)
+        self.body_meshes = []
         self.electrodes = {}
         for name in electrode_names:
-            try:
-                # Try to get block by name
-                self.electrodes[name] = self.headset.get_block_by_name(name)
+            electrode = self._get_named_part_mesh(name)
+            if electrode is not None:
+                self.electrodes[name] = electrode
                 print(f"Found electrode: {name}")
-            except Exception as e:
-                print(f"Warning: Could not find electrode '{name}' in the model: {e}")
-                # If we can't find the electrode, we'll create a placeholder
-                # This is just so the script doesn't crash if the model doesn't have all electrodes
-                sphere = pv.Sphere(radius=0.01, center=(0, 0, 0))
+            elif name in self.electrode_name_to_position_center:
+                position = self.electrode_name_to_position_center[name]
+                sphere = pv.Sphere(radius=0.005, center=position)
                 sphere.name = name
                 self.electrodes[name] = sphere
-                            
-                if name in self.electrode_name_to_position_center:
-                    # Create a sphere at the electrode position
-                    position = self.electrode_name_to_position_center[name]
-                    sphere = pv.Sphere(radius=0.005, center=position)
-                    sphere.name = name
-                    # Add the sphere to the plotter with a name
-                    self.electrodes[name] = sphere
-                    print(f"Created electrode sphere: {name} at position {position}")
-                else:
-                    print(f"Warning: No position defined for electrode '{name}'")
-        
-        # Add model to the scene
-        self.plotter.add_mesh(self.headset, color='lightgray')
-        
-        # Add electrodes with initial color (yellow)
-        for name, electrode in self.electrodes.items():
-            self.plotter.add_mesh(electrode, color='yellow', name=name)
+                print(f"Created electrode sphere: {name} at position {position}")
+            else:
+                print(f"Warning: No mesh or position defined for electrode '{name}'")
+        ## END for name in electrode_names...
+
+        for idx, part_name in self.electrode_names_dict.items():
+            if part_name in self.electrodes:
+                continue
+            part = self._get_part_mesh_by_index(idx)
+            if part is not None:
+                self.body_meshes.append(part)
+        ## END for idx, part_name in self.electrode_names_dict.items()...
+
+        self._add_scene_meshes(electrode_colors={name: 'yellow' for name in self.electrodes})
         
         # Add a title
         self.plotter.add_text("EEG Electrode Quality Visualization\nRed = Poor Quality, Green = Good Quality", position="upper_left", font_size=12, color='white')
@@ -171,6 +168,48 @@ class EEGVisualizer:
 
         ## set default camera position
         self.plotter.camera_position = default_camera_pos
+
+
+    @staticmethod
+    def _unwrap_leaf(block):
+        """Unwrap nested single-child MultiBlocks down to a leaf dataset."""
+        while isinstance(block, pv.MultiBlock):
+            if block.n_blocks == 0:
+                return None
+            block = block[0]
+        return block
+
+
+    def _get_parts_root(self, mesh):
+        """Return the MultiBlock whose children are the per-part Node_* blocks."""
+        root = mesh
+        while isinstance(root, pv.MultiBlock) and root.n_blocks == 1 and isinstance(root[0], pv.MultiBlock):
+            root = root[0]
+        return root
+
+
+    def _get_part_mesh_by_index(self, idx):
+        if not isinstance(self.parts_root, pv.MultiBlock) or idx < 0 or idx >= self.parts_root.n_blocks:
+            return None
+        return self._unwrap_leaf(self.parts_root[idx])
+
+
+    def _get_named_part_mesh(self, name):
+        idx = self._electrode_name_to_index.get(name)
+        if idx is None:
+            return None
+        return self._get_part_mesh_by_index(idx)
+
+
+    def _add_scene_meshes(self, electrode_colors=None):
+        """Add body (gray) + electrode meshes without double-drawing electrode parts."""
+        electrode_colors = electrode_colors or {}
+        for body in self.body_meshes:
+            self.plotter.add_mesh(body, color='lightgray')
+        ## END for body in self.body_meshes...
+        for name, electrode in self.electrodes.items():
+            self.plotter.add_mesh(electrode, color=electrode_colors.get(name, 'yellow'), name=name)
+        ## END for name, electrode in self.electrodes.items()...
 
 
     def create_widgets(self):
@@ -320,17 +359,15 @@ class EEGVisualizer:
         # Create a new plotter
         # plotter = pv.Plotter(notebook=True)
         self.plotter.clear()
-        
-        # Add the headset
-        self.plotter.add_mesh(self.headset, color='lightgray')
-        
-        # Add electrodes with updated colors
+
+        electrode_colors = {}
         for i, name in enumerate(electrode_names):
             if i < len(quality_values) and name in self.electrodes:
                 quality = quality_values[i]
-                color = [1-quality, quality, 0]  # R,G,B
-                self.plotter.add_mesh(self.electrodes[name], color=color)
-        
+                electrode_colors[name] = [1 - quality, quality, 0]  # R,G,B
+        ## END for i, name in enumerate(electrode_names)...
+        self._add_scene_meshes(electrode_colors=electrode_colors)
+
         # Add title
         self.plotter.add_text("EEG Electrode Quality Visualization\nRed = Poor Quality, Green = Good Quality", position="upper_left", font_size=12, color='white')
         
@@ -370,7 +407,13 @@ class EEGVisualizer:
                 print("Ready. Adjust sliders or click buttons to update visualization.")
         else:
             ## non-notebook widget mode (pyqt)
+            # MultiPlotter.show() only reveals the window; it does not run the Qt event loop.
             self.multi_plotter.show()
+            app = self.multi_plotter.app
+            exec_fn = getattr(app, 'exec', None) or getattr(app, 'exec_', None)
+            if exec_fn is None:
+                raise RuntimeError('Qt QApplication has no exec/exec_ method')
+            exec_fn()
 
 
 # Run the visualizer
@@ -385,7 +428,7 @@ if __name__ == "__main__":
     
     try:
         visualizer = EEGVisualizer(model_path=args.model, update_interval=args.interval, is_notebook=False)
-        # visualizer.run()
+        visualizer.show()
     except Exception as e:
         print(f"Error: {e}")
         sys.exit(1)
