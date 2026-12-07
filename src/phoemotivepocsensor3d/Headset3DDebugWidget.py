@@ -91,6 +91,11 @@ CQ_TIER_COLORS: Dict[str, str] = {
 }
 DEFAULT_ELECTRODE_COLOR = '#ffff00'
 BODY_MESH_COLOR = '#c8c8c8'
+ELECTRODE_LABEL_FONT_SIZE = 9
+ELECTRODE_LABEL_TEXT_COLOR = '#f0f0f0'
+# Push labels slightly outward from the pad so the colored contact stays visible.
+ELECTRODE_LABEL_RADIAL_FRAC = 0.065  # fraction of headset diagonal
+ELECTRODE_LABEL_RADIAL_MIN = 0.008
 
 try:
     from pypho_timeline.rendering.helpers.eeg_quality_colors import (  # type: ignore
@@ -414,14 +419,28 @@ def _sample_to_quality_dict(sample: Union[Mapping[str, float], Sequence[float], 
     return {name: float(arr[i]) for i, name in enumerate(QUALITY_CHANNEL_NAMES)}
 
 
+def _numpy_to_vtk_matrix4x4(user_matrix: np.ndarray):
+    from vtkmodules.vtkCommonMath import vtkMatrix4x4
+
+    m = np.asarray(user_matrix, dtype=float).reshape(4, 4)
+    vm = vtkMatrix4x4()
+    for i in range(4):
+        for j in range(4):
+            vm.SetElement(i, j, float(m[i, j]))
+        ## END for j in range(4)...
+    ## END for i in range(4)...
+    return vm
+
+
 def _set_actor_user_matrix(actor, user_matrix: np.ndarray) -> None:
+    # PyVista actors accept ndarray via ``user_matrix``; raw VTK Prop3D needs vtkMatrix4x4.
     try:
         actor.user_matrix = user_matrix
         return
     except Exception:
         pass
     try:
-        actor.SetUserMatrix(user_matrix)
+        actor.SetUserMatrix(_numpy_to_vtk_matrix4x4(user_matrix))
     except Exception as exc:
         logger.warning('Could not set mesh user matrix: %s', exc)
 
@@ -456,13 +475,15 @@ class Headset3DDebugWidget(QtWidgets.QWidget):
     _LSL_POLL_MS = 33
     _QUALITY_POLL_MS = 150
     _CALIB_STEP_DEG = 5.0
+    _ELECTRODE_LABEL_ACTOR_NAME = 'electrode_labels'
 
-    def __init__(self, model_path: Optional[Union[str, Path]] = None, mesh_opacity: float = 0.95, mesh_base_rotation: Optional[np.ndarray] = None, parent=None, *, show_controls: bool = True, enable_internal_lsl: bool = True, color_mode: str = 'discrete'):
+    def __init__(self, model_path: Optional[Union[str, Path]] = None, mesh_opacity: float = 0.95, mesh_base_rotation: Optional[np.ndarray] = None, parent=None, *, show_controls: bool = True, enable_internal_lsl: bool = True, color_mode: str = 'discrete', show_electrode_labels: bool = True):
         super().__init__(parent)
         self._model_path = Path(model_path).expanduser().resolve() if model_path is not None else default_epoc_mesh_path()
         self._mesh_opacity = float(mesh_opacity)
         self._show_controls = bool(show_controls)
         self._enable_internal_lsl = bool(enable_internal_lsl)
+        self._show_electrode_labels = bool(show_electrode_labels)
         self._color_mode: str = 'continuous' if str(color_mode).lower() == 'continuous' else 'discrete'
         self._mesh_base = np.asarray(mesh_base_rotation if mesh_base_rotation is not None else MESH_BASE_ROTATION, dtype=float).reshape(4, 4).copy()
         self._q = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
@@ -475,6 +496,9 @@ class Headset3DDebugWidget(QtWidgets.QWidget):
         self._electrode_actors: Dict[str, object] = {}
         self._body_actors: List = []
         self._all_mesh_actors: List = []
+        self._electrode_label_names: List[str] = []
+        self._electrode_label_base_pts: Optional[np.ndarray] = None  # (N,3) mesh-local
+        self._electrode_label_actors: List = []  # vtkBillboardTextActor3D (Prop3D, follows user_matrix)
         self._headset_mesh = None  # bounds proxy (merged or first body)
         self._mesh_actor = None  # legacy alias: first oriented actor
         self._plotter = None
@@ -966,6 +990,150 @@ class Headset3DDebugWidget(QtWidgets.QWidget):
             return 0.12
 
 
+    def _headset_diag(self) -> float:
+        if self._headset_mesh is None:
+            return 0.15
+        try:
+            xmin, xmax, ymin, ymax, zmin, zmax = self._headset_mesh.bounds
+            return max(1e-6, float(np.linalg.norm([xmax - xmin, ymax - ymin, zmax - zmin])))
+        except Exception:
+            return 0.15
+
+
+    def _electrode_center(self, name: str, mesh) -> np.ndarray:
+        try:
+            return np.asarray(mesh.center, dtype=float).ravel()[:3]
+        except Exception:
+            pass
+        fallback = ELECTRODE_NAME_TO_POSITION_CENTER.get(name)
+        if fallback is not None:
+            return np.asarray(fallback, dtype=float).ravel()[:3]
+        return np.zeros(3, dtype=float)
+
+
+    def _compute_electrode_label_base_positions(self) -> Tuple[List[str], np.ndarray]:
+        """Mesh-local label anchors: pad center + small radial offset (away from headset centroid)."""
+        names: List[str] = []
+        centers: List[np.ndarray] = []
+        for name in QUALITY_CHANNEL_NAMES:
+            mesh = self._electrode_meshes.get(name)
+            if mesh is None:
+                continue
+            names.append(name)
+            centers.append(self._electrode_center(name, mesh))
+        ## END for name in QUALITY_CHANNEL_NAMES...
+
+        if not names:
+            return [], np.zeros((0, 3), dtype=float)
+        center_arr = np.asarray(centers, dtype=float).reshape(-1, 3)
+        headset_centroid = center_arr.mean(axis=0)
+        radial = center_arr - headset_centroid
+        norms = np.linalg.norm(radial, axis=1, keepdims=True)
+        norms = np.maximum(norms, 1e-8)
+        unit = radial / norms
+        offset = max(ELECTRODE_LABEL_RADIAL_MIN, ELECTRODE_LABEL_RADIAL_FRAC * self._headset_diag())
+        label_pts = center_arr + unit * offset
+        return names, label_pts
+
+
+    def _install_electrode_labels(self) -> None:
+        """Add camera-facing 3D billboard labels at mesh-local offsets.
+
+        Billboard actors rebuild their camera-facing transform every frame and effectively
+        ignore ``UserMatrix``, so orientation is applied by rewriting ``SetPosition`` from
+        mesh-local anchors in ``_sync_electrode_label_positions`` (not via mesh UserMatrix).
+        """
+        self._remove_electrode_labels()
+        if not self._show_electrode_labels or self._plotter is None or not PYVISTA_AVAILABLE:
+            return
+        names, base_pts = self._compute_electrode_label_base_positions()
+        if not names:
+            return
+        try:
+            from vtkmodules.vtkRenderingCore import vtkBillboardTextActor3D
+        except Exception as exc:
+            logger.warning('vtkBillboardTextActor3D unavailable for electrode labels: %s', exc)
+            return
+
+        self._electrode_label_names = list(names)
+        self._electrode_label_base_pts = np.asarray(base_pts, dtype=float).reshape(-1, 3).copy()
+        # World-scale text size relative to headset size (billboard font size alone is screen-ish).
+        label_scale = max(0.004, 0.035 * self._headset_diag())
+        qcolor = QtGui.QColor(ELECTRODE_LABEL_TEXT_COLOR)
+        rgb = (qcolor.redF(), qcolor.greenF(), qcolor.blueF())
+
+        for name, pt in zip(self._electrode_label_names, self._electrode_label_base_pts):
+            actor = vtkBillboardTextActor3D()
+            actor.SetInput(str(name))
+            actor.SetPosition(float(pt[0]), float(pt[1]), float(pt[2]))
+            actor.SetScale(label_scale)
+            try:
+                # Keep UserMatrix identity — position is updated explicitly on orientation change.
+                actor.SetUserMatrix(None)
+            except Exception:
+                pass
+            try:
+                prop = actor.GetTextProperty()
+                prop.SetFontSize(max(12, int(ELECTRODE_LABEL_FONT_SIZE)))
+                prop.SetColor(float(rgb[0]), float(rgb[1]), float(rgb[2]))
+                prop.SetBold(True)
+                prop.ShadowOff()
+                prop.SetJustificationToCentered()
+                prop.SetVerticalJustificationToCentered()
+            except Exception:
+                pass
+            try:
+                self._plotter.add_actor(actor, name=f'{self._ELECTRODE_LABEL_ACTOR_NAME}_{name}', reset_camera=False)
+            except TypeError:
+                self._plotter.add_actor(actor)
+            except Exception:
+                try:
+                    self._plotter.renderer.AddActor(actor)
+                except Exception as exc:
+                    logger.warning('Could not add electrode label actor %s: %s', name, exc)
+                    continue
+            self._electrode_label_actors.append(actor)
+        ## END for name, pt in zip(...)...
+
+
+    def _remove_electrode_labels(self) -> None:
+        if self._plotter is not None:
+            for name in list(self._electrode_label_names):
+                try:
+                    self._plotter.remove_actor(f'{self._ELECTRODE_LABEL_ACTOR_NAME}_{name}')
+                except Exception:
+                    pass
+            ## END for name in list(self._electrode_label_names)...
+            for actor in self._electrode_label_actors:
+                try:
+                    self._plotter.remove_actor(actor)
+                except Exception:
+                    pass
+            ## END for actor in self._electrode_label_actors...
+        self._electrode_label_actors = []
+        self._electrode_label_names = []
+        self._electrode_label_base_pts = None
+
+
+    def _sync_electrode_label_positions(self, user_matrix: np.ndarray) -> None:
+        """Move billboard labels to world positions = user_matrix @ mesh-local anchors."""
+        if not self._electrode_label_actors or self._electrode_label_base_pts is None:
+            return
+        m = np.asarray(user_matrix, dtype=float).reshape(4, 4)
+        r = m[:3, :3]
+        t = m[:3, 3]
+        pts = self._electrode_label_base_pts @ r.T + t
+        n = min(len(self._electrode_label_actors), int(pts.shape[0]))
+        for i in range(n):
+            actor = self._electrode_label_actors[i]
+            pt = pts[i]
+            try:
+                actor.SetPosition(float(pt[0]), float(pt[1]), float(pt[2]))
+            except Exception as exc:
+                logger.debug('Electrode label SetPosition failed: %s', exc)
+        ## END for i in range(n)...
+
+
     def _show_reference_axes(self) -> None:
         self._hide_reference_axes()
         if self._plotter is None or not PYVISTA_AVAILABLE:
@@ -1158,6 +1326,7 @@ class Headset3DDebugWidget(QtWidgets.QWidget):
             self._all_mesh_actors.append(actor)
         ## END for name, mesh in self._electrode_meshes.items()...
         self._mesh_actor = self._all_mesh_actors[0] if self._all_mesh_actors else None
+        self._install_electrode_labels()
 
         self._apply_orientation()
         self._apply_quality_colors()
@@ -1178,7 +1347,7 @@ class Headset3DDebugWidget(QtWidgets.QWidget):
 
 
     def _apply_orientation(self) -> None:
-        if not self._all_mesh_actors:
+        if not self._all_mesh_actors and not self._electrode_label_actors:
             return
         if self._calibrate_mode:
             q_rel = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
@@ -1188,6 +1357,8 @@ class Headset3DDebugWidget(QtWidgets.QWidget):
         for actor in self._all_mesh_actors:
             _set_actor_user_matrix(actor, user_matrix)
         ## END for actor in self._all_mesh_actors...
+        # Billboards ignore UserMatrix (camera-facing); push world positions explicitly.
+        self._sync_electrode_label_positions(user_matrix)
         if self._plotter is not None:
             self._plotter.render()
 
