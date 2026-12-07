@@ -498,7 +498,8 @@ class Headset3DDebugWidget(QtWidgets.QWidget):
         self._all_mesh_actors: List = []
         self._electrode_label_names: List[str] = []
         self._electrode_label_base_pts: Optional[np.ndarray] = None  # (N,3) mesh-local
-        self._electrode_label_actors: List = []  # vtkBillboardTextActor3D (Prop3D, follows user_matrix)
+        self._electrode_label_actors: List = []  # vtkBillboardTextActor3D
+        self._label_overlay_renderer = None  # layer-1 renderer so labels draw above mesh depth
         self._headset_mesh = None  # bounds proxy (merged or first body)
         self._mesh_actor = None  # legacy alias: first oriented actor
         self._plotter = None
@@ -896,6 +897,7 @@ class Headset3DDebugWidget(QtWidgets.QWidget):
         self.exit_calibrate_mode()
         self.stop_lsl()
         self.stop_quality_lsl()
+        self._teardown_label_overlay_renderer()
         if self._plotter is not None:
             try:
                 self._plotter.close()
@@ -1036,12 +1038,58 @@ class Headset3DDebugWidget(QtWidgets.QWidget):
         return names, label_pts
 
 
+    def _ensure_label_overlay_renderer(self):
+        """Layer-1 transparent overlay sharing the plotter camera (labels always on top of mesh)."""
+        if self._label_overlay_renderer is not None:
+            return self._label_overlay_renderer
+        if self._plotter is None:
+            return None
+        try:
+            from vtkmodules.vtkRenderingCore import vtkRenderer
+        except Exception as exc:
+            logger.warning('vtkRenderer unavailable for label overlay: %s', exc)
+            return None
+        try:
+            main = self._plotter.renderer
+            rw = self._plotter.render_window
+            main.SetLayer(0)
+            rw.SetNumberOfLayers(max(2, int(rw.GetNumberOfLayers())))
+            overlay = vtkRenderer()
+            overlay.SetLayer(1)
+            overlay.SetActiveCamera(main.GetActiveCamera())
+            # Keep mesh pixels from layer 0; this layer starts with a fresh depth buffer so
+            # labels are never occluded by headset/electrode geometry.
+            overlay.SetErase(False)
+            overlay.InteractiveOff()
+            rw.AddRenderer(overlay)
+            self._label_overlay_renderer = overlay
+            return overlay
+        except Exception as exc:
+            logger.warning('Failed to create label overlay renderer: %s', exc)
+            self._label_overlay_renderer = None
+            return None
+
+
+    def _teardown_label_overlay_renderer(self) -> None:
+        self._remove_electrode_labels()
+        overlay = self._label_overlay_renderer
+        self._label_overlay_renderer = None
+        if overlay is None or self._plotter is None:
+            return
+        try:
+            rw = self._plotter.render_window
+            rw.RemoveRenderer(overlay)
+        except Exception:
+            pass
+
+
     def _install_electrode_labels(self) -> None:
         """Add camera-facing 3D billboard labels at mesh-local offsets.
 
         Billboard actors rebuild their camera-facing transform every frame and effectively
         ignore ``UserMatrix``, so orientation is applied by rewriting ``SetPosition`` from
-        mesh-local anchors in ``_sync_electrode_label_positions`` (not via mesh UserMatrix).
+        mesh-local anchors in ``_sync_electrode_label_positions``. Labels live on a separate
+        render-window layer so headset meshes never depth-occlude them.
         """
         self._remove_electrode_labels()
         if not self._show_electrode_labels or self._plotter is None or not PYVISTA_AVAILABLE:
@@ -1053,6 +1101,10 @@ class Headset3DDebugWidget(QtWidgets.QWidget):
             from vtkmodules.vtkRenderingCore import vtkBillboardTextActor3D
         except Exception as exc:
             logger.warning('vtkBillboardTextActor3D unavailable for electrode labels: %s', exc)
+            return
+
+        overlay = self._ensure_label_overlay_renderer()
+        if overlay is None:
             return
 
         self._electrode_label_names = list(names)
@@ -1083,33 +1135,28 @@ class Headset3DDebugWidget(QtWidgets.QWidget):
             except Exception:
                 pass
             try:
-                self._plotter.add_actor(actor, name=f'{self._ELECTRODE_LABEL_ACTOR_NAME}_{name}', reset_camera=False)
-            except TypeError:
-                self._plotter.add_actor(actor)
-            except Exception:
-                try:
-                    self._plotter.renderer.AddActor(actor)
-                except Exception as exc:
-                    logger.warning('Could not add electrode label actor %s: %s', name, exc)
-                    continue
+                overlay.AddActor(actor)
+            except Exception as exc:
+                logger.warning('Could not add electrode label actor %s: %s', name, exc)
+                continue
             self._electrode_label_actors.append(actor)
         ## END for name, pt in zip(...)...
 
 
     def _remove_electrode_labels(self) -> None:
-        if self._plotter is not None:
-            for name in list(self._electrode_label_names):
+        overlay = self._label_overlay_renderer
+        for actor in self._electrode_label_actors:
+            if overlay is not None:
                 try:
-                    self._plotter.remove_actor(f'{self._ELECTRODE_LABEL_ACTOR_NAME}_{name}')
+                    overlay.RemoveActor(actor)
                 except Exception:
                     pass
-            ## END for name in list(self._electrode_label_names)...
-            for actor in self._electrode_label_actors:
+            if self._plotter is not None:
                 try:
                     self._plotter.remove_actor(actor)
                 except Exception:
                     pass
-            ## END for actor in self._electrode_label_actors...
+        ## END for actor in self._electrode_label_actors...
         self._electrode_label_actors = []
         self._electrode_label_names = []
         self._electrode_label_base_pts = None
