@@ -3,3 +3,11 @@ src/phoemotivepocsensor3d/Resources/_DEP_OLD
 **/__pycache__
 desktop.ini
 FM-{67918FBE-79BB-4B83-B8A6-55A6A613AC5A}.ico
+src/phoemotivepocsensor3d/Resources/meshes/CompleteEmotivEpocEEG.glb.nomad_misnamed.bak
+src/phoemotivepocsensor3d/Resources/meshes/CompleteEmotivEpocEEG.nom
+src/phoemotivepocsensor3d/Resources/meshes/CompleteEmotivEpocEEG_attemptFix.glb
+src/phoemotivepocsensor3d/Resources/meshes/CompleteEmotivEpocEEG_misoriented.glb
+src/phoemotivepocsensor3d/Resources/meshes/CompleteEmotivEpocEEG1.mtl
+src/phoemotivepocsensor3d/Resources/meshes/CompleteEmotivEpocEEG1.obj
+src/phoemotivepocsensor3d/Resources/meshes/PhoAllElectrodes_EmotivEpoc+_EEG v21.mtl
+src/phoemotivepocsensor3d/Resources/meshes/PhoAllElectrodes_EmotivEpoc+_EEG v21.obj
